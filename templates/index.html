@@ -1,0 +1,1077 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Histology Artifact Annotator</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/fabric.js/5.3.0/fabric.min.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%; width: 100%;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-size: 13px; color: #e8e8e8; background: #1e1e1e; overflow: hidden;
+  }
+  #app { display: flex; flex-direction: column; height: 100vh; width: 100vw; }
+
+  /* Toolbar */
+  #toolbar {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 8px 12px; background: #2b2b2b; border-bottom: 1px solid #111;
+    flex: 0 0 auto;
+  }
+  #toolbar button {
+    background: #3a3a3a; color: #eee; border: 1px solid #555; border-radius: 4px;
+    padding: 6px 12px; cursor: pointer; font-size: 13px;
+  }
+  #toolbar button:hover { background: #484848; }
+  #toolbar button.active { background: #f5d000; color: #222; border-color: #f5d000; font-weight: 600; }
+  #toolbar .sep { width: 1px; height: 24px; background: #555; margin: 0 4px; }
+  #toolbar .label-btn.fold  { border-color: #FF4444; }
+  #toolbar .label-btn.tear  { border-color: #4488FF; }
+  #toolbar .label-btn.lumen { border-color: #FF8C00; }
+  #slice-counter { margin-left: auto; font-weight: 600; color: #ccc; }
+
+  /* Body: sidebar + main */
+  #body { display: flex; flex: 1 1 auto; min-height: 0; }
+  #sidebar {
+    width: 250px; flex: 0 0 250px; background: #252525; border-right: 1px solid #111;
+    overflow-y: auto;
+  }
+  #sidebar .slice-item {
+    display: flex; align-items: center; gap: 8px; padding: 8px 12px;
+    cursor: pointer; border-bottom: 1px solid #2e2e2e; user-select: none;
+  }
+  #sidebar .slice-item:hover { background: #303030; }
+  #sidebar .slice-item.active { background: #0d4a6b; }
+  #sidebar .dot {
+    width: 9px; height: 9px; border-radius: 50%; flex: 0 0 9px;
+    background: transparent; border: 1px solid #555;
+  }
+  #sidebar .dot.annotated { background: #36c25a; border-color: #36c25a; }
+  #sidebar .stem { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* Main canvas area */
+  #main {
+    flex: 1 1 auto; position: relative; min-width: 0;
+    background: #161616; overflow: hidden;
+  }
+  #canvas-wrap { position: absolute; inset: 0; }
+  #error-overlay {
+    position: absolute; inset: 0; display: none;
+    align-items: center; justify-content: center; text-align: center;
+    background: rgba(20,0,0,0.85); color: #ff8080; font-size: 16px; padding: 30px;
+    z-index: 20;
+  }
+
+  /* Status bar */
+  #statusbar {
+    display: flex; align-items: center; gap: 20px; flex: 0 0 auto;
+    padding: 6px 12px; background: #2b2b2b; border-top: 1px solid #111;
+    font-size: 12px; color: #bbb;
+  }
+  #status-flash { color: #36c25a; font-weight: 600; }
+  #status-warn  { color: #f5d000; font-weight: 600; }
+  #status-error { color: #ff6060; font-weight: 600; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="toolbar">
+    <button id="btn-prev">◀ Previous</button>
+    <button id="btn-next">Next ▶</button>
+    <span class="sep"></span>
+    <button id="btn-draw">Draw</button>
+    <button id="btn-delete">Delete selected</button>
+    <span class="sep"></span>
+    <button id="btn-fold"  class="label-btn fold">Fold</button>
+    <button id="btn-tear"  class="label-btn tear">Tear</button>
+    <button id="btn-lumen" class="label-btn lumen">Lumen</button>
+    <span class="sep"></span>
+    <button id="btn-export">Export COCO JSON</button>
+    <span id="slice-counter">Slice 0 / 0</span>
+  </div>
+
+  <div id="body">
+    <div id="sidebar"></div>
+    <div id="main">
+      <div id="canvas-wrap">
+        <canvas id="c"></canvas>
+      </div>
+      <div id="error-overlay"></div>
+    </div>
+  </div>
+
+  <div id="statusbar">
+    <span id="status-mode">Mode: select</span>
+    <span id="status-count">Polygons: 0</span>
+    <span id="status-zoom">Zoom: 100%</span>
+    <span id="status-flash"></span>
+    <span id="status-warn"></span>
+    <span id="status-error"></span>
+  </div>
+</div>
+
+<script>
+"use strict";
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+const LABEL_STYLE = {
+  // `color` drives the crosshatch fill (hex, used by the SVG pattern).
+  // `border` is the polygon outline — kept thin and semi-transparent so edges
+  // read as a soft mask boundary rather than a hard vector line.
+  unlabelled: { color: "#FF0000", border: "rgba(255,0,0,0.55)",   width: 1 },
+  fold:       { color: "#FF4444", border: "rgba(255,68,68,0.55)", width: 1 },
+  tear:       { color: "#4488FF", border: "rgba(68,136,255,0.6)", width: 1 },
+  lumen:      { color: "#FF8C00", border: "rgba(255,140,0,0.6)",  width: 1 },
+};
+const SELECTED_BORDER = "rgba(255,255,255,0.95)";
+const SELECTED_WIDTH = 2;
+
+// ---------------------------------------------------------------------------
+// Crosshatch SVG pattern (one per label, created once at startup)
+// ---------------------------------------------------------------------------
+function makeCrosshatchPattern(color) {
+  // Fine, soft, semi-transparent mesh so the tissue reads clearly through it
+  // (like a translucent mask overlay rather than a hard vector fill).
+  const size = 8;
+  const sw = 0.6;     // thin hatch lines
+  const op = 0.45;    // translucent
+  const svg = `
+    <svg xmlns='http://www.w3.org/2000/svg' width='${size}' height='${size}'>
+      <line x1='0' y1='0' x2='${size}' y2='${size}'
+            stroke='${color}' stroke-width='${sw}' opacity='${op}'/>
+      <line x1='${size}' y1='0' x2='0' y2='${size}'
+            stroke='${color}' stroke-width='${sw}' opacity='${op}'/>
+    </svg>`;
+  const url = 'data:image/svg+xml,' + encodeURIComponent(svg);
+  const img = new Image();
+  img.src = url;
+  // Re-render once the pattern image has decoded.
+  img.onload = function () { if (canvas) canvas.requestRenderAll(); };
+  return new fabric.Pattern({ source: img, repeat: 'repeat' });
+}
+
+const PATTERNS = {
+  unlabelled: makeCrosshatchPattern(LABEL_STYLE.unlabelled.color),
+  fold:       makeCrosshatchPattern(LABEL_STYLE.fold.color),
+  tear:       makeCrosshatchPattern(LABEL_STYLE.tear.color),
+  lumen:      makeCrosshatchPattern(LABEL_STYLE.lumen.color),
+};
+
+// ---------------------------------------------------------------------------
+// Global state
+// ---------------------------------------------------------------------------
+let canvas = null;
+let slices = [];          // [{stem, annotated}]
+let currentIndex = -1;    // index into slices
+let currentStem = null;
+let currentImgDims = { w: 0, h: 0 };
+let nextPolyId = 0;       // local id allocator for new polygons
+// Displayed image pixels per 8 um/px polygon unit. The image is shown at full
+// resolution while polygons are stored at 8 um/px, so scene coords = image
+// coords = polygonCoord * polyScale. Save/export divide back out by polyScale.
+let polyScale = 1;
+
+// Draw-mode state
+let drawMode = false;
+let drawPoints = [];      // array of [x, y] in image-pixel coords
+let drawCircles = [];     // temp fabric.Circle vertex markers
+let previewLine = null;   // temp dashed preview line
+
+// Pan state
+let spaceDown = false;
+let isPanning = false;
+let lastPan = { x: 0, y: 0 };
+
+// ---------------------------------------------------------------------------
+// Fabric custom polygon vertex controls (canonical Fabric 5.x pattern)
+// ---------------------------------------------------------------------------
+function polygonPositionHandler(dim, finalMatrix, fabricObject) {
+  const x = fabricObject.points[this.pointIndex].x - fabricObject.pathOffset.x;
+  const y = fabricObject.points[this.pointIndex].y - fabricObject.pathOffset.y;
+  // Guard: setCoords() can run before the object is added to a canvas
+  // (e.g. during creation), in which case there is no viewportTransform yet.
+  const vpt = (fabricObject.canvas && fabricObject.canvas.viewportTransform)
+    || [1, 0, 0, 1, 0, 0];
+  return fabric.util.transformPoint(
+    { x: x, y: y },
+    fabric.util.multiplyTransformMatrices(
+      vpt,
+      fabricObject.calcTransformMatrix()
+    )
+  );
+}
+
+function polygonActionHandler(eventData, transform, x, y) {
+  const polygon = transform.target;
+  const currentControl = polygon.controls[polygon.__corner];
+  const mouseLocalPosition = polygon.toLocalPoint(
+    new fabric.Point(x, y), 'center', 'center');
+  const polygonBaseSize = polygon._getNonTransformedDimensions();
+  const size = polygon._getTransformedDimensions(0, 0);
+  const finalPointPosition = {
+    x: mouseLocalPosition.x * polygonBaseSize.x / size.x + polygon.pathOffset.x,
+    y: mouseLocalPosition.y * polygonBaseSize.y / size.y + polygon.pathOffset.y,
+  };
+  polygon.points[currentControl.pointIndex] = finalPointPosition;
+  return true;
+}
+
+function anchorWrapper(anchorIndex, fn) {
+  return function (eventData, transform, x, y) {
+    const fabricObject = transform.target;
+    const absolutePoint = fabric.util.transformPoint({
+      x: (fabricObject.points[anchorIndex].x - fabricObject.pathOffset.x),
+      y: (fabricObject.points[anchorIndex].y - fabricObject.pathOffset.y),
+    }, fabricObject.calcTransformMatrix());
+    const actionPerformed = fn(eventData, transform, x, y);
+    fabricObject._setPositionDimensions({});
+    const polygonBaseSize = fabricObject._getNonTransformedDimensions();
+    const newX =
+      (fabricObject.points[anchorIndex].x - fabricObject.pathOffset.x) / polygonBaseSize.x;
+    const newY =
+      (fabricObject.points[anchorIndex].y - fabricObject.pathOffset.y) / polygonBaseSize.y;
+    fabricObject.setPositionByOrigin(absolutePoint, newX + 0.5, newY + 0.5);
+    return actionPerformed;
+  };
+}
+
+function buildVertexControls(poly) {
+  const controls = {};
+  for (let i = 0; i < poly.points.length; i++) {
+    controls['p' + i] = new fabric.Control({
+      positionHandler: polygonPositionHandler,
+      actionHandler: anchorWrapper(
+        i > 0 ? i - 1 : poly.points.length - 1, polygonActionHandler),
+      actionName: 'modifyPolygon',
+      pointIndex: i,
+    });
+  }
+  poly.controls = controls;
+}
+
+// ---------------------------------------------------------------------------
+// Polygon creation / styling
+// ---------------------------------------------------------------------------
+function applyPolygonStyle(poly, selected) {
+  if (poly.annKind === 'hole') {
+    // Holes carry no class and are just empty space — the tissue shows through
+    // the parent's punched clipPath. Draw nothing by default; only outline a
+    // hole (dashed) when it is selected, so it can still be found and edited.
+    poly.set({
+      fill: '',
+      stroke: selected ? SELECTED_BORDER : 'transparent',
+      strokeWidth: selected ? SELECTED_WIDTH : 0,
+      strokeDashArray: selected ? [4, 3] : null,
+      borderColor: SELECTED_BORDER,
+    });
+    return;
+  }
+  const style = LABEL_STYLE[poly.annLabel || 'unlabelled'];
+  poly.set({
+    fill: PATTERNS[poly.annLabel || 'unlabelled'],
+    stroke: selected ? SELECTED_BORDER : style.border,
+    strokeWidth: selected ? SELECTED_WIDTH : style.width,
+    strokeDashArray: null,
+    borderColor: SELECTED_BORDER,
+  });
+}
+
+function createPolygon(points, label, id, kind, parent) {
+  const poly = new fabric.Polygon(points, {
+    objectCaching: false,
+    transparentCorners: false,
+    cornerColor: '#ffffff',
+    cornerStrokeColor: '#222222',
+    cornerStyle: 'circle',
+    cornerSize: 9,
+    hasBorders: true,
+    lockRotation: true,
+    lockScalingFlip: true,
+    perPixelTargetFind: false,
+    strokeUniform: true,   // keep the outline thin regardless of object scaling
+  });
+  poly.annLabel = label || null;
+  poly.annId = (id !== undefined && id !== null) ? id : nextPolyId++;
+  if (poly.annId >= nextPolyId) nextPolyId = poly.annId + 1;
+  poly.annKind = (kind === 'hole') ? 'hole' : 'exterior';
+  poly.annParent = (parent === undefined || parent === null) ? null : parent;
+  applyPolygonStyle(poly, false);
+  buildVertexControls(poly);
+  // NB: do not call setCoords() here — the polygon is not on a canvas yet and
+  // the vertex controls' positionHandler needs canvas.viewportTransform.
+  // Callers call poly.setCoords() after canvas.add(poly).
+  return poly;
+}
+
+// Polygon vertices in scene coordinates (== displayed image pixels), fully
+// decoupled from zoom/pan/fit (viewportTransform is never applied here).
+function polygonScenePoints(poly) {
+  const matrix = poly.calcTransformMatrix();
+  return poly.points.map(function (p) {
+    const pt = new fabric.Point(p.x - poly.pathOffset.x, p.y - poly.pathOffset.y);
+    const abs = fabric.util.transformPoint(pt, matrix);
+    return [abs.x, abs.y];
+  });
+}
+
+// Polygon vertices in 8 um/px image space — what we store and export. Converts
+// scene (display) coords back out by the current display scale.
+function polygonImagePoints(poly) {
+  return polygonScenePoints(poly).map(function (p) {
+    return [Math.round(p[0] / polyScale * 100) / 100,
+            Math.round(p[1] / polyScale * 100) / 100];
+  });
+}
+
+function allPolygons() {
+  return canvas.getObjects().filter(function (o) { return o.type === 'polygon'; });
+}
+
+// ---------------------------------------------------------------------------
+// Hole handling
+//
+// The detection script encodes regions with holes as GeoJSON/shapely-style
+// rings: an exterior ring (one winding) plus inner "hole" rings (opposite
+// winding) nested inside it. We keep every ring as an independently editable
+// polygon, but (a) render hole rings with no fill and a subtle dashed outline,
+// and (b) give each exterior an inverted clipPath built from its holes so the
+// crosshatch fill is punched out where the holes are — the tissue shows
+// through, matching the source visualization.
+// ---------------------------------------------------------------------------
+function ringSignedArea(pts) {
+  let a = 0;
+  const n = pts.length;
+  for (let i = 0; i < n; i++) {
+    const p1 = pts[i], p2 = pts[(i + 1) % n];
+    a += p1[0] * p2[1] - p2[0] * p1[1];
+  }
+  return a / 2;
+}
+function ringCentroid(pts) {
+  let sx = 0, sy = 0;
+  for (const p of pts) { sx += p[0]; sy += p[1]; }
+  return [sx / pts.length, sy / pts.length];
+}
+function pointInRing(pts, x, y) {
+  let inside = false, n = pts.length, j = n - 1;
+  for (let i = 0; i < n; i++) {
+    const xi = pts[i][0], yi = pts[i][1], xj = pts[j][0], yj = pts[j][1];
+    if (((yi > y) !== (yj > y)) &&
+        (x < (xj - xi) * (y - yi) / ((yj - yi) || 1e-12) + xi)) {
+      inside = !inside;
+    }
+    j = i;
+  }
+  return inside;
+}
+
+// Normalize raw polygon records into rings with explicit {kind, parent}.
+// Uses kind/parent if already present (e.g. reloaded from session state);
+// otherwise classifies via winding + containment.
+function normalizeRings(raw) {
+  const rings = (raw || [])
+    .filter(function (p) { return (p.points || []).length >= 3; })
+    .map(function (p) {
+      return {
+        id: p.id,
+        label: (p.label && LABEL_STYLE[p.label]) ? p.label : null,
+        points: p.points.map(function (xy) { return [xy[0], xy[1]]; }),
+        kind: (p.kind === 'hole' || p.kind === 'exterior') ? p.kind : null,
+        parent: (p.parent === undefined ? null : p.parent),
+      };
+    });
+
+  const needClassify = rings.some(function (r) { return r.kind === null; });
+  if (needClassify) {
+    const meta = rings.map(function (r) {
+      const a = ringSignedArea(r.points);
+      return { a: a, abs: Math.abs(a), c: ringCentroid(r.points) };
+    });
+    rings.forEach(function (r, i) {
+      let parent = null, pArea = Infinity;
+      for (let j = 0; j < rings.length; j++) {
+        if (i === j) continue;
+        if (meta[j].abs > meta[i].abs && meta[j].abs < pArea &&
+            (meta[j].a > 0) !== (meta[i].a > 0) &&
+            pointInRing(rings[j].points, meta[i].c[0], meta[i].c[1])) {
+          parent = rings[j].id;
+          pArea = meta[j].abs;
+        }
+      }
+      r.kind = (parent !== null) ? 'hole' : 'exterior';
+      r.parent = parent;
+    });
+  }
+  return rings;
+}
+
+// Build/refresh each exterior's inverted clipPath from its current holes.
+function rebuildHoleClips() {
+  const polys = allPolygons();
+  const holesByParent = {};
+  polys.forEach(function (p) {
+    if (p.annKind === 'hole' && p.annParent != null) {
+      (holesByParent[p.annParent] = holesByParent[p.annParent] || []).push(p);
+    }
+  });
+  polys.forEach(function (parent) {
+    if (parent.annKind === 'hole') return;
+    const holes = holesByParent[parent.annId];
+    if (!holes || !holes.length) {
+      if (parent.clipPath) { parent.clipPath = null; parent.dirty = true; }
+      return;
+    }
+    let d = '';
+    holes.forEach(function (h) {
+      const pts = polygonScenePoints(h);
+      if (pts.length < 3) return;
+      d += 'M ' + pts.map(function (p) { return p[0] + ' ' + p[1]; }).join(' L ') + ' Z ';
+    });
+    parent.clipPath = new fabric.Path(d, {
+      absolutePositioned: true,
+      inverted: true,
+    });
+    parent.dirty = true;
+  });
+  canvas.requestRenderAll();
+}
+
+function clearPolygons() {
+  allPolygons().forEach(function (o) { canvas.remove(o); });
+}
+
+// Render a set of rings onto the canvas (shared by slice load and undo/redo).
+function renderRings(rings) {
+  clearPolygons();
+  nextPolyId = 0;
+  // Exteriors first, then holes, so hole outlines sit above parent fills.
+  const ordered = rings.filter(function (r) { return r.kind !== 'hole'; })
+    .concat(rings.filter(function (r) { return r.kind === 'hole'; }));
+  ordered.forEach(function (r) {
+    // r.points are in 8 um/px space; scale to scene (display image) pixels.
+    const pts = r.points.map(function (xy) {
+      return { x: xy[0] * polyScale, y: xy[1] * polyScale };
+    });
+    const poly = createPolygon(pts, r.label, r.id, r.kind, r.parent);
+    poly.selectable = !drawMode;
+    poly.evented = !drawMode;
+    canvas.add(poly);
+    poly.setCoords();
+  });
+  rebuildHoleClips();
+  canvas.requestRenderAll();
+  updateStatus();
+}
+
+// ---------------------------------------------------------------------------
+// Undo / redo (snapshot-based)
+// ---------------------------------------------------------------------------
+let history = [];
+let histIndex = -1;
+let restoring = false;
+
+function resetHistory() {
+  history = [JSON.stringify(collectPolygonState())];
+  histIndex = 0;
+}
+function pushHistory() {
+  if (restoring) return;
+  const s = JSON.stringify(collectPolygonState());
+  if (history[histIndex] === s) return;          // nothing actually changed
+  history = history.slice(0, histIndex + 1);
+  history.push(s);
+  if (history.length > 60) history.shift();
+  histIndex = history.length - 1;
+}
+function applyHistory() {
+  restoring = true;
+  const rings = normalizeRings(JSON.parse(history[histIndex]));
+  renderRings(rings);
+  restoring = false;
+}
+function undo() { if (histIndex > 0) { histIndex--; applyHistory(); } }
+function redo() { if (histIndex < history.length - 1) { histIndex++; applyHistory(); } }
+
+// ---------------------------------------------------------------------------
+// Selection styling refresh
+// ---------------------------------------------------------------------------
+function refreshSelectionStyles() {
+  const active = canvas.getActiveObject();
+  const selectedSet = new Set();
+  if (active) {
+    if (active.type === 'activeSelection') {
+      active.getObjects().forEach(function (o) { selectedSet.add(o); });
+    } else {
+      selectedSet.add(active);
+    }
+  }
+  allPolygons().forEach(function (poly) {
+    applyPolygonStyle(poly, selectedSet.has(poly));
+  });
+  canvas.requestRenderAll();
+}
+
+// ---------------------------------------------------------------------------
+// Canvas setup
+// ---------------------------------------------------------------------------
+function initCanvas() {
+  canvas = new fabric.Canvas('c', {
+    backgroundColor: '#161616',
+    selection: true,
+    preserveObjectStacking: true,
+    fireRightClick: true,
+    stopContextMenu: true,
+  });
+  resizeCanvas();
+
+  // Selection styling
+  canvas.on('selection:created', refreshSelectionStyles);
+  canvas.on('selection:updated', refreshSelectionStyles);
+  canvas.on('selection:cleared', refreshSelectionStyles);
+
+  // After a vertex drag / move: refresh hole cutouts and record history.
+  canvas.on('object:modified', function () {
+    rebuildHoleClips();
+    updateStatus();
+    pushHistory();
+  });
+
+  // Wheel zoom around cursor
+  canvas.on('mouse:wheel', function (opt) {
+    const delta = opt.e.deltaY;
+    let zoom = canvas.getZoom();
+    zoom *= Math.pow(0.999, delta);
+    zoom = Math.min(Math.max(zoom, 0.02), 40);
+    canvas.zoomToPoint({ x: opt.e.offsetX, y: opt.e.offsetY }, zoom);
+    opt.e.preventDefault();
+    opt.e.stopPropagation();
+    updateStatus();
+  });
+
+  // Mouse down: pan / draw
+  canvas.on('mouse:down', function (opt) {
+    const e = opt.e;
+    const isMiddle = e.button === 1;
+    const isPanGesture = isMiddle || (spaceDown && e.button === 0);
+
+    if (isPanGesture) {
+      isPanning = true;
+      canvas.selection = false;
+      lastPan = { x: e.clientX, y: e.clientY };
+      canvas.setCursor('grabbing');
+      e.preventDefault();
+      return;
+    }
+
+    if (drawMode && e.button === 0) {
+      addDrawVertex(opt);
+      return;
+    }
+  });
+
+  canvas.on('mouse:move', function (opt) {
+    const e = opt.e;
+    if (isPanning) {
+      const vpt = canvas.viewportTransform;
+      vpt[4] += e.clientX - lastPan.x;
+      vpt[5] += e.clientY - lastPan.y;
+      lastPan = { x: e.clientX, y: e.clientY };
+      canvas.setViewportTransform(vpt);
+      canvas.requestRenderAll();
+      return;
+    }
+    if (drawMode && drawPoints.length > 0) {
+      updatePreviewLine(opt);
+    }
+  });
+
+  canvas.on('mouse:up', function () {
+    if (isPanning) {
+      isPanning = false;
+      canvas.selection = !drawMode;
+      canvas.setCursor('default');
+    }
+  });
+
+  // Double-click closes the in-progress polygon
+  canvas.on('mouse:dblclick', function () {
+    if (drawMode) finalizeDrawing();
+  });
+}
+
+function resizeCanvas() {
+  const main = document.getElementById('main');
+  canvas.setWidth(main.clientWidth);
+  canvas.setHeight(main.clientHeight);
+  canvas.calcOffset();
+  canvas.requestRenderAll();
+}
+
+function fitToScreen(w, h) {
+  const cw = canvas.getWidth();
+  const ch = canvas.getHeight();
+  if (w <= 0 || h <= 0) return;
+  const scale = Math.min(cw / w, ch / h) * 0.95;
+  const vpt = [scale, 0, 0, scale, (cw - w * scale) / 2, (ch - h * scale) / 2];
+  canvas.setViewportTransform(vpt);
+  updateStatus();
+}
+
+// ---------------------------------------------------------------------------
+// Draw mode
+// ---------------------------------------------------------------------------
+function setDrawMode(on) {
+  drawMode = on;
+  const btn = document.getElementById('btn-draw');
+  if (on) {
+    btn.classList.add('active');
+    canvas.discardActiveObject();
+    canvas.selection = false;
+    allPolygons().forEach(function (p) { p.selectable = false; p.evented = false; });
+    refreshSelectionStyles();
+  } else {
+    btn.classList.remove('active');
+    cancelDrawing();
+    canvas.selection = true;
+    allPolygons().forEach(function (p) { p.selectable = true; p.evented = true; });
+  }
+  canvas.requestRenderAll();
+  updateStatus();
+}
+
+function vertexRadius() {
+  return 4 / canvas.getZoom();
+}
+
+function addDrawVertex(opt) {
+  const p = canvas.getPointer(opt.e); // scene/image coordinates
+  drawPoints.push([p.x, p.y]);
+  const r = vertexRadius();
+  const circle = new fabric.Circle({
+    left: p.x, top: p.y, radius: r, originX: 'center', originY: 'center',
+    fill: LABEL_STYLE.unlabelled.color === '#888888' ? '#FF4444' : '#FF4444',
+    stroke: '#ffffff', strokeWidth: 1 / canvas.getZoom(),
+    selectable: false, evented: false, objectCaching: false,
+  });
+  drawCircles.push(circle);
+  canvas.add(circle);
+  canvas.requestRenderAll();
+}
+
+function updatePreviewLine(opt) {
+  const p = canvas.getPointer(opt.e);
+  const last = drawPoints[drawPoints.length - 1];
+  if (previewLine) {
+    canvas.remove(previewLine);
+    previewLine = null;
+  }
+  previewLine = new fabric.Line([last[0], last[1], p.x, p.y], {
+    stroke: '#FF4444', strokeWidth: 1.2 / canvas.getZoom(),
+    strokeDashArray: [5 / canvas.getZoom(), 4 / canvas.getZoom()],
+    selectable: false, evented: false, objectCaching: false,
+  });
+  canvas.add(previewLine);
+  canvas.requestRenderAll();
+}
+
+function clearDrawTemps() {
+  drawCircles.forEach(function (c) { canvas.remove(c); });
+  drawCircles = [];
+  if (previewLine) { canvas.remove(previewLine); previewLine = null; }
+}
+
+function cancelDrawing() {
+  clearDrawTemps();
+  drawPoints = [];
+  canvas.requestRenderAll();
+}
+
+function dedupePoints(pts) {
+  const out = [];
+  const tol = 1.0; // image pixels
+  for (let i = 0; i < pts.length; i++) {
+    if (out.length === 0) { out.push(pts[i]); continue; }
+    const prev = out[out.length - 1];
+    const dx = pts[i][0] - prev[0];
+    const dy = pts[i][1] - prev[1];
+    if (Math.hypot(dx, dy) > tol) out.push(pts[i]);
+  }
+  // Drop a closing duplicate of the first point if present.
+  if (out.length > 1) {
+    const a = out[0], b = out[out.length - 1];
+    if (Math.hypot(a[0] - b[0], a[1] - b[1]) <= tol) out.pop();
+  }
+  return out;
+}
+
+function finalizeDrawing() {
+  const pts = dedupePoints(drawPoints);
+  clearDrawTemps();
+  drawPoints = [];
+  if (pts.length < 3) {
+    canvas.requestRenderAll();
+    return;
+  }
+  const poly = createPolygon(
+    pts.map(function (p) { return { x: p[0], y: p[1] }; }), null, nextPolyId++);
+  // While draw mode is on, keep new polygon non-interactive until draw mode ends.
+  poly.selectable = !drawMode;
+  poly.evented = !drawMode;
+  canvas.add(poly);
+  poly.setCoords();
+  canvas.requestRenderAll();
+  updateStatus();
+  pushHistory();
+}
+
+// ---------------------------------------------------------------------------
+// Labelling
+// ---------------------------------------------------------------------------
+function assignLabel(label) {
+  const active = canvas.getActiveObject();
+  if (!active) { return; }
+  const targets = active.type === 'activeSelection' ? active.getObjects() : [active];
+  let assignedAny = false;
+  targets.forEach(function (poly) {
+    if (poly.type !== 'polygon') return;
+    if (poly.annKind === 'hole') return;   // holes carry no class
+    poly.annLabel = label;
+    applyPolygonStyle(poly, true);
+    assignedAny = true;
+  });
+  if (assignedAny) {
+    canvas.requestRenderAll();
+    // Mark slice annotated in sidebar (first label assigned makes it green).
+    if (currentIndex >= 0 && !slices[currentIndex].annotated) {
+      slices[currentIndex].annotated = true;
+      renderSidebar();
+    }
+    updateStatus();
+    pushHistory();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Delete
+// ---------------------------------------------------------------------------
+function deleteSelected() {
+  const objs = canvas.getActiveObjects();
+  if (!objs.length) return;
+  objs.forEach(function (o) { if (o.type === 'polygon') canvas.remove(o); });
+  canvas.discardActiveObject();
+  rebuildHoleClips();   // a deleted hole must stop punching its parent
+  canvas.requestRenderAll();
+  updateStatus();
+  pushHistory();
+}
+
+// ---------------------------------------------------------------------------
+// Status bar
+// ---------------------------------------------------------------------------
+function updateStatus() {
+  document.getElementById('status-mode').textContent =
+    'Mode: ' + (drawMode ? 'draw' : 'select');
+  document.getElementById('status-count').textContent =
+    'Polygons: ' + allPolygons().length;
+  document.getElementById('status-zoom').textContent =
+    'Zoom: ' + Math.round(canvas.getZoom() * 100) + '%';
+  document.getElementById('slice-counter').textContent =
+    'Slice ' + (currentIndex >= 0 ? currentIndex + 1 : 0) + ' / ' + slices.length;
+}
+
+let flashTimer = null;
+function flashSaved() {
+  const el = document.getElementById('status-flash');
+  el.textContent = 'Saved ✓';
+  if (flashTimer) clearTimeout(flashTimer);
+  flashTimer = setTimeout(function () { el.textContent = ''; }, 1500);
+}
+function setWarn(msg) { document.getElementById('status-warn').textContent = msg || ''; }
+function setError(msg) { document.getElementById('status-error').textContent = msg || ''; }
+
+function showImageError(msg) {
+  const ov = document.getElementById('error-overlay');
+  ov.textContent = msg;
+  ov.style.display = 'flex';
+}
+function hideImageError() {
+  document.getElementById('error-overlay').style.display = 'none';
+}
+
+// ---------------------------------------------------------------------------
+// Sidebar
+// ---------------------------------------------------------------------------
+function renderSidebar() {
+  const sb = document.getElementById('sidebar');
+  sb.innerHTML = '';
+  slices.forEach(function (s, idx) {
+    const item = document.createElement('div');
+    item.className = 'slice-item' + (idx === currentIndex ? ' active' : '');
+    const dot = document.createElement('div');
+    dot.className = 'dot' + (s.annotated ? ' annotated' : '');
+    const name = document.createElement('div');
+    name.className = 'stem';
+    name.textContent = s.stem;
+    item.appendChild(dot);
+    item.appendChild(name);
+    item.addEventListener('click', function () { navigateTo(idx); });
+    sb.appendChild(item);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Networking: load / save / export
+// ---------------------------------------------------------------------------
+async function loadSlices() {
+  const resp = await fetch('/api/slices');
+  if (!resp.ok) throw new Error('Could not load slice list.');
+  slices = await resp.json();
+  renderSidebar();
+  updateStatus();
+}
+
+function loadImageBackground(stem) {
+  return new Promise(function (resolve, reject) {
+    const url = '/api/image/' + encodeURIComponent(stem);
+    fetch(url).then(function (resp) {
+      if (!resp.ok) { reject(new Error('Image not found for ' + stem)); return; }
+      return resp.blob();
+    }).then(function (blob) {
+      if (!blob) return;
+      const objURL = URL.createObjectURL(blob);
+      fabric.Image.fromURL(objURL, function (img) {
+        if (!img) { reject(new Error('Could not decode image for ' + stem)); return; }
+        img.set({ left: 0, top: 0, selectable: false, evented: false,
+                  originX: 'left', originY: 'top' });
+        currentImgDims = { w: img.width, h: img.height };
+        canvas.setBackgroundImage(img, function () {
+          fitToScreen(img.width, img.height);
+          canvas.requestRenderAll();
+          URL.revokeObjectURL(objURL);
+          resolve();
+        });
+      }, { crossOrigin: 'anonymous' });
+    }).catch(reject);
+  });
+}
+
+async function loadPolygons(stem) {
+  const resp = await fetch('/api/polygons/' + encodeURIComponent(stem));
+  if (!resp.ok) throw new Error('Could not load polygons for ' + stem);
+  return resp.json();
+}
+
+async function navigateTo(idx) {
+  if (idx < 0 || idx >= slices.length) return;
+  // Auto-save the current slice before leaving it.
+  if (currentStem !== null) {
+    try { await saveCurrent(true); }
+    catch (err) { setError('Save failed: ' + err.message); }
+  }
+  await loadSlice(idx);
+}
+
+async function loadSlice(idx) {
+  currentIndex = idx;
+  currentStem = slices[idx].stem;
+  setWarn(''); setError(''); hideImageError();
+
+  // Reset draw mode and clear the canvas.
+  if (drawMode) setDrawMode(false);
+  canvas.discardActiveObject();
+  canvas.getObjects().slice().forEach(function (o) { canvas.remove(o); });
+  canvas.setBackgroundImage(null, canvas.requestRenderAll.bind(canvas));
+  nextPolyId = 0;
+  polyScale = 1;
+  currentImgDims = { w: 0, h: 0 };
+  renderSidebar();
+  updateStatus();
+
+  // Load image (background).
+  try {
+    await loadImageBackground(currentStem);
+  } catch (err) {
+    showImageError('⚠ ' + err.message +
+      '\n\nCheck that the TIFF file exists in HIST_DIR.');
+  }
+
+  // Load polygons.
+  let data;
+  try {
+    data = await loadPolygons(currentStem);
+  } catch (err) {
+    setError('Polygon load failed: ' + err.message);
+    data = { polygons: [] };
+  }
+
+  if (data.missing) {
+    setWarn('⚠ No polygon JSON found for this slice — starting empty.');
+  }
+
+  // The image is shown at full resolution; polygons live in 8 um/px space.
+  // Derive the scale from the actual returned image size vs the polygon-space
+  // width so display and polygons stay aligned regardless of DISPLAY_UM_PER_PX.
+  const polySpaceW = data.width || currentImgDims.w || 1;
+  polyScale = (currentImgDims.w > 0) ? (currentImgDims.w / polySpaceW) : 1;
+
+  const rings = normalizeRings(data.polygons || []);
+  renderRings(rings);
+  resetHistory();
+}
+
+function collectPolygonState() {
+  return allPolygons().map(function (poly) {
+    return {
+      id: poly.annId,
+      label: poly.annLabel || null,
+      points: polygonImagePoints(poly),
+      kind: poly.annKind || 'exterior',
+      parent: (poly.annParent == null) ? null : poly.annParent,
+    };
+  });
+}
+
+async function saveCurrent(silent) {
+  if (currentStem === null) return;
+  const payload = { polygons: collectPolygonState() };
+  const resp = await fetch('/api/save/' + encodeURIComponent(currentStem), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) {
+    let msg = 'HTTP ' + resp.status;
+    try { const j = await resp.json(); if (j.error) msg = j.error; } catch (e) {}
+    throw new Error(msg);
+  }
+  const result = await resp.json();
+  if (currentIndex >= 0) {
+    slices[currentIndex].annotated = !!result.annotated;
+    renderSidebar();
+  }
+  if (!silent) flashSaved();
+  else flashSaved();
+  setError('');
+}
+
+async function doExport() {
+  // Save current slice first.
+  if (currentStem !== null) {
+    try { await saveCurrent(true); }
+    catch (err) { setError('Save failed: ' + err.message); }
+  }
+  const anyAnnotated = slices.some(function (s) { return s.annotated; });
+  if (!anyAnnotated) {
+    alert('No annotated slices to export. Label at least one polygon first.');
+    return;
+  }
+  try {
+    const resp = await fetch('/api/export', { method: 'POST' });
+    if (!resp.ok) {
+      let msg = 'HTTP ' + resp.status;
+      try { const j = await resp.json(); if (j.error) msg = j.error; } catch (e) {}
+      throw new Error(msg);
+    }
+    const blob = await resp.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'annotations.json';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  } catch (err) {
+    setError('Export failed: ' + err.message);
+    alert('Export failed: ' + err.message);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard
+// ---------------------------------------------------------------------------
+function onKeyDown(e) {
+  // Undo / redo: Cmd/Ctrl+Z, and Cmd/Ctrl+Shift+Z (or Cmd/Ctrl+Y) to redo.
+  if ((e.metaKey || e.ctrlKey) && (e.key === 'z' || e.key === 'Z')) {
+    e.preventDefault();
+    if (e.shiftKey) redo(); else undo();
+    return;
+  }
+  if ((e.metaKey || e.ctrlKey) && (e.key === 'y' || e.key === 'Y')) {
+    e.preventDefault();
+    redo();
+    return;
+  }
+  if (e.code === 'Space') {
+    spaceDown = true;
+    e.preventDefault();
+    return;
+  }
+  if (e.key === 'Escape') {
+    if (drawMode) { cancelDrawing(); }
+    else { canvas.discardActiveObject(); canvas.requestRenderAll(); }
+    return;
+  }
+  if (e.key === 'Delete' || e.key === 'Backspace') {
+    if (!drawMode) { deleteSelected(); e.preventDefault(); }
+    return;
+  }
+}
+function onKeyUp(e) {
+  if (e.code === 'Space') { spaceDown = false; e.preventDefault(); }
+}
+
+// ---------------------------------------------------------------------------
+// Wire up UI
+// ---------------------------------------------------------------------------
+function bindUI() {
+  document.getElementById('btn-prev').addEventListener('click', function () {
+    if (currentIndex > 0) navigateTo(currentIndex - 1);
+  });
+  document.getElementById('btn-next').addEventListener('click', function () {
+    if (currentIndex < slices.length - 1) navigateTo(currentIndex + 1);
+  });
+  document.getElementById('btn-draw').addEventListener('click', function () {
+    setDrawMode(!drawMode);
+  });
+  document.getElementById('btn-delete').addEventListener('click', deleteSelected);
+  document.getElementById('btn-fold').addEventListener('click', function () { assignLabel('fold'); });
+  document.getElementById('btn-tear').addEventListener('click', function () { assignLabel('tear'); });
+  document.getElementById('btn-lumen').addEventListener('click', function () { assignLabel('lumen'); });
+  document.getElementById('btn-export').addEventListener('click', doExport);
+
+  window.addEventListener('keydown', onKeyDown);
+  window.addEventListener('keyup', onKeyUp);
+  window.addEventListener('resize', function () {
+    resizeCanvas();
+    if (currentImgDims.w) fitToScreen(currentImgDims.w, currentImgDims.h);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Boot
+// ---------------------------------------------------------------------------
+async function boot() {
+  initCanvas();
+  bindUI();
+  try {
+    await loadSlices();
+  } catch (err) {
+    setError('Could not load slices: ' + err.message);
+    return;
+  }
+  if (slices.length > 0) {
+    await loadSlice(0);
+  } else {
+    showImageError('No slices found.\n\nCheck HIST_DIR and POLY_DIR in app.py.');
+  }
+}
+
+window.addEventListener('DOMContentLoaded', boot);
+</script>
+</body>
+</html>
