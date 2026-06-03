@@ -20,8 +20,9 @@ from PIL import Image
 # -----------------------------------------------------------------------------
 # Configuration
 # -----------------------------------------------------------------------------
-HIST_DIR = Path(__file__).parent / "histology"
-POLY_DIR = Path(__file__).parent / "polygons"
+HIST_DIR = Path("/Users/louisa/PycharmProjects/3Dreconstruction/entire_dataset/histology")
+MASK_DIR = Path("/Users/louisa/PycharmProjects/3Dreconstruction/registration/histology_masks")
+POLY_DIR = Path("/Users/louisa/PycharmProjects/3Dreconstruction/artifacts-solver/results/polygons")
 
 # Original histology pixel size and the working resolution the polygons live in.
 ORIG_UM_PER_PX = 0.93
@@ -40,7 +41,7 @@ DISPLAY_FACTOR = ORIG_UM_PER_PX / DISPLAY_UM_PER_PX  # 1.0 = original resolution
 # Port for the local server. NOTE: avoid 5000 on macOS — the AirPlay Receiver
 # (Control Center) listens there and returns "403 Forbidden", especially over
 # IPv6 (localhost / ::1). Override with the PORT env var if 5001 is taken.
-PORT = int(os.environ.get("PORT", "5001"))
+PORT = int(os.environ.get("PORT", "5002"))
 
 # Where session state and exports are written.
 EXPORT_DIR = Path(__file__).parent / "exports"
@@ -207,6 +208,26 @@ def api_image(stem):
         abort(500, description=f"Could not read image '{stem}': {exc}")
 
     return send_file(buf, mimetype="image/jpeg")
+
+
+@app.route("/api/mask/<stem>")
+def api_mask(stem):
+    mask_path = MASK_DIR / f"{stem}_mask.png"
+    if not mask_path.exists():
+        abort(404)
+    try:
+        with Image.open(mask_path) as im:
+            im = im.convert("L")
+            if abs(DISPLAY_FACTOR - 1.0) > 1e-6:
+                new_w = max(1, round(im.width * DISPLAY_FACTOR))
+                new_h = max(1, round(im.height * DISPLAY_FACTOR))
+                im = im.resize((new_w, new_h), Image.NEAREST)
+            buf = io.BytesIO()
+            im.save(buf, format="PNG")
+            buf.seek(0)
+    except OSError as exc:
+        abort(500, description=f"Could not read mask '{stem}': {exc}")
+    return send_file(buf, mimetype="image/png")
 
 
 @app.route("/api/polygons/<stem>")

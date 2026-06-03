@@ -82,6 +82,12 @@
     <button id="btn-next">Next ▶</button>
     <span class="sep"></span>
     <button id="btn-draw">Draw</button>
+    <button id="btn-wand">Wand</button>
+    <span id="wand-tol-wrap" style="display:none; align-items:center; gap:4px; color:#ccc; font-size:12px;">
+      Edge <input type="range" id="wand-tol" min="0" max="40" value="15"
+                 style="width:60px; cursor:pointer; accent-color:#f5d000; vertical-align:middle;">
+      <span id="wand-tol-val">15</span>
+    </span>
     <button id="btn-delete">Delete selected</button>
     <span class="sep"></span>
     <button id="btn-fold"  class="label-btn fold">Fold</button>
@@ -181,6 +187,12 @@ let drawPoints = [];      // array of [x, y] in image-pixel coords
 let drawCircles = [];     // temp fabric.Circle vertex markers
 let previewLine = null;   // temp dashed preview line
 
+// Wand state
+let wandMode    = false;
+let wandTol     = 15;     // 0–40: max gradient allowed to enter a pixel (edge threshold)
+let wandImgData  = null;  // {data, w, h, sc} — pixel cache built at slice load time
+let wandMaskData = null;  // Uint8Array (w*h), 1 = tissue, built at slice load time
+
 // Pan state
 let spaceDown = false;
 let isPanning = false;
@@ -254,6 +266,67 @@ function buildVertexControls(poly) {
 }
 
 // ---------------------------------------------------------------------------
+// Edge-click: insert a new vertex on an edge of the selected polygon
+// ---------------------------------------------------------------------------
+function closestPointOnSegment(p, a, b) {
+  const dx = b.x - a.x, dy = b.y - a.y;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 1e-10) return { dist: Math.hypot(p.x - a.x, p.y - a.y), pt: { x: a.x, y: a.y } };
+  const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq));
+  const pt = { x: a.x + t * dx, y: a.y + t * dy };
+  return { dist: Math.hypot(p.x - pt.x, p.y - pt.y), pt };
+}
+
+function tryInsertVertex(poly, opt) {
+  // If the click lands on an existing vertex handle, let Fabric handle it as a drag.
+  const vpPointer = canvas.getPointer(opt.e, true);
+  if (poly._findTargetCorner(vpPointer)) return false;
+
+  const clickScene = canvas.getPointer(opt.e);
+  const mat = poly.calcTransformMatrix();
+  const ox  = poly.pathOffset.x, oy = poly.pathOffset.y;
+  const pts = poly.points;
+  const n   = pts.length;
+
+  // Vertices in scene space.
+  const scenePts = pts.map(function(p) {
+    return fabric.util.transformPoint({ x: p.x - ox, y: p.y - oy }, mat);
+  });
+
+  // Don't insert if the click is near an existing vertex.
+  const vertexTol = 12 / canvas.getZoom();
+  for (let i = 0; i < n; i++) {
+    if (Math.hypot(clickScene.x - scenePts[i].x, clickScene.y - scenePts[i].y) < vertexTol) {
+      return false;
+    }
+  }
+
+  // Find the nearest edge; bail if the click is not close enough to any edge.
+  const edgeTol = 8 / canvas.getZoom();
+  let bestDist = Infinity, bestEdge = -1;
+  for (let i = 0; i < n; i++) {
+    const r = closestPointOnSegment(clickScene, scenePts[i], scenePts[(i + 1) % n]);
+    if (r.dist < bestDist) { bestDist = r.dist; bestEdge = i; }
+  }
+  if (bestDist > edgeTol) return false;
+
+  // Insert the new vertex at the exact click position in polygon-local space.
+  // Fabric's __onMouseDown runs _findTargetCorner after this handler returns,
+  // so it will find the new vertex (at the click position) and start a drag.
+  const invMat   = fabric.util.invertTransform(mat);
+  const localCtr = fabric.util.transformPoint(clickScene, invMat);
+  const newPoint = { x: localCtr.x + ox, y: localCtr.y + oy };
+  pts.splice(bestEdge + 1, 0, newPoint);
+
+  poly._setPositionDimensions({});
+  buildVertexControls(poly);
+  poly.setCoords();
+  canvas.requestRenderAll();
+  pushHistory();
+  return true;
+}
+
+// ---------------------------------------------------------------------------
 // Polygon creation / styling
 // ---------------------------------------------------------------------------
 function applyPolygonStyle(poly, selected) {
@@ -288,7 +361,7 @@ function createPolygon(points, label, id, kind, parent) {
     cornerStrokeColor: '#222222',
     cornerStyle: 'circle',
     cornerSize: 9,
-    hasBorders: true,
+    hasBorders: false,
     lockRotation: true,
     lockScalingFlip: true,
     perPixelTargetFind: false,
@@ -301,6 +374,30 @@ function createPolygon(points, label, id, kind, parent) {
   poly.annParent = (parent === undefined || parent === null) ? null : parent;
   applyPolygonStyle(poly, false);
   buildVertexControls(poly);
+
+  // Point-in-polygon hit detection: click selects only when the cursor is
+  // actually inside the polygon shape, not anywhere in its bounding box.
+  // Uses the full viewport+object transform so it stays correct after pan/zoom.
+  poly.containsPoint = function(point) {
+    const vpt     = this.canvas ? this.canvas.viewportTransform : [1, 0, 0, 1, 0, 0];
+    const combined = fabric.util.multiplyTransformMatrices(vpt, this.calcTransformMatrix());
+    const invMat   = fabric.util.invertTransform(combined);
+    const local    = fabric.util.transformPoint(point, invMat);
+    const pts      = this.points;
+    if (!pts || pts.length < 3) return false;
+    const ox = this.pathOffset.x, oy = this.pathOffset.y;
+    let inside = false;
+    for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+      const xi = pts[i].x - ox, yi = pts[i].y - oy;
+      const xj = pts[j].x - ox, yj = pts[j].y - oy;
+      if (((yi > local.y) !== (yj > local.y)) &&
+          (local.x < (xj - xi) * (local.y - yi) / (yj - yi) + xi)) {
+        inside = !inside;
+      }
+    }
+    return inside;
+  };
+
   // NB: do not call setCoords() here — the polygon is not on a canvas yet and
   // the vertex controls' positionHandler needs canvas.viewportTransform.
   // Callers call poly.setCoords() after canvas.add(poly).
@@ -556,7 +653,8 @@ function initCanvas() {
   canvas.on('mouse:down', function (opt) {
     const e = opt.e;
     const isMiddle = e.button === 1;
-    const isPanGesture = isMiddle || (spaceDown && e.button === 0);
+    const isPanGesture = isMiddle || (spaceDown && e.button === 0) ||
+                         (!drawMode && !wandMode && e.button === 0 && !opt.target);
 
     if (isPanGesture) {
       isPanning = true;
@@ -570,6 +668,19 @@ function initCanvas() {
     if (drawMode && e.button === 0) {
       addDrawVertex(opt);
       return;
+    }
+
+    if (wandMode && e.button === 0) {
+      doWand(opt);
+      return;
+    }
+
+    // Edge-click on the already-selected polygon: insert a new draggable vertex.
+    if (!drawMode && e.button === 0) {
+      const active = canvas.getActiveObject();
+      if (opt.target && opt.target.type === 'polygon' && opt.target === active) {
+        tryInsertVertex(opt.target, opt);
+      }
     }
   });
 
@@ -629,6 +740,7 @@ function setDrawMode(on) {
   const btn = document.getElementById('btn-draw');
   if (on) {
     btn.classList.add('active');
+    if (wandMode) setWandMode(false);
     canvas.discardActiveObject();
     canvas.selection = false;
     allPolygons().forEach(function (p) { p.selectable = false; p.evented = false; });
@@ -649,17 +761,32 @@ function vertexRadius() {
 
 function addDrawVertex(opt) {
   const p = canvas.getPointer(opt.e); // scene/image coordinates
+
+  // Snap-to-first-vertex: clicking within tolerance of the first point closes the polygon.
+  if (drawPoints.length >= 3) {
+    const first = drawPoints[0];
+    const snapTol = Math.max(12, 20 / canvas.getZoom());
+    if (Math.hypot(p.x - first[0], p.y - first[1]) < snapTol) {
+      finalizeDrawing();
+      return;
+    }
+  }
+
+  const isFirst = drawPoints.length === 0;
   drawPoints.push([p.x, p.y]);
   const r = vertexRadius();
   const circle = new fabric.Circle({
-    left: p.x, top: p.y, radius: r, originX: 'center', originY: 'center',
-    fill: LABEL_STYLE.unlabelled.color === '#888888' ? '#FF4444' : '#FF4444',
+    left: p.x, top: p.y,
+    radius: isFirst ? r * 1.8 : r,
+    originX: 'center', originY: 'center',
+    fill: '#FF4444',
     stroke: '#ffffff', strokeWidth: 1 / canvas.getZoom(),
     selectable: false, evented: false, objectCaching: false,
   });
   drawCircles.push(circle);
   canvas.add(circle);
   canvas.requestRenderAll();
+  updateStatus();
 }
 
 function updatePreviewLine(opt) {
@@ -729,6 +856,173 @@ function finalizeDrawing() {
 }
 
 // ---------------------------------------------------------------------------
+// Magic wand
+// ---------------------------------------------------------------------------
+function setWandMode(on) {
+  wandMode = on;
+  document.getElementById('btn-wand').classList.toggle('active', on);
+  document.getElementById('wand-tol-wrap').style.display = on ? 'flex' : 'none';
+  if (on) {
+    if (drawMode) setDrawMode(false);
+    canvas.discardActiveObject();
+    canvas.selection = false;
+    allPolygons().forEach(function(p) { p.selectable = false; p.evented = false; });
+  } else {
+    canvas.selection = true;
+    allPolygons().forEach(function(p) { p.selectable = true; p.evented = true; });
+  }
+  canvas.requestRenderAll();
+  updateStatus();
+}
+
+// Fast 3×3 mean blur on RGB channels — reduces JPEG noise so edge detection
+// can use a tight tolerance without false-stopping inside uniform regions.
+function blurRGB(data, w, h) {
+  const out = new Uint8ClampedArray(data.length);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let r = 0, g = 0, b = 0, n = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = x + dx, ny = y + dy;
+          if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+          const i = (ny * w + nx) * 4;
+          r += data[i]; g += data[i+1]; b += data[i+2]; n++;
+        }
+      }
+      const i = (y * w + x) * 4;
+      out[i] = r/n; out[i+1] = g/n; out[i+2] = b/n; out[i+3] = 255;
+    }
+  }
+  return out;
+}
+
+// BFS region growing driven by a pre-computed gradient map.
+// Expands only into pixels whose gradient ≤ tol (interior pixels);
+// stops at pixels with gradient > tol (edge pixels).
+// This is independent of seed colour — only the click position matters.
+function wandFloodFill(grad, w, h, sx, sy, tol, maskData) {
+  const mask  = new Uint8Array(w * h);
+  const queue = new Int32Array(w * h);
+  let head = 0, tail = 0;
+  mask[sy * w + sx] = 1;
+  queue[tail++] = sy * w + sx;
+  while (head < tail) {
+    const p = queue[head++];
+    const x = p % w, y = (p / w) | 0;
+    const ns = [x > 0 && p-1, x < w-1 && p+1, y > 0 && p-w, y < h-1 && p+w];
+    for (let d = 0; d < 4; d++) {
+      const np = ns[d]; if (np === false || mask[np]) continue;
+      if (maskData && !maskData[np]) continue;
+      if (grad[np] > tol) continue;  // don't cross edges
+      mask[np] = 1; queue[tail++] = np;
+    }
+  }
+  return mask;
+}
+
+// Extract boundary chains from a binary mask as directed pixel-edge segments.
+// Returns the chain with the largest POSITIVE shoelace area — this is the outer
+// CW boundary that encloses the filled region, not a hole boundary (which is CCW).
+function wandContour(mask, w, h) {
+  const get = (x, y) => (x >= 0 && x < w && y >= 0 && y < h) ? mask[y*w+x] : 0;
+  const edges = [];
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (!mask[y*w+x]) continue;
+      if (!get(x,   y-1)) edges.push([x,   y,   x+1, y  ]);  // top
+      if (!get(x+1, y  )) edges.push([x+1, y,   x+1, y+1]);  // right
+      if (!get(x,   y+1)) edges.push([x+1, y+1, x,   y+1]);  // bottom (reversed → CW)
+      if (!get(x-1, y  )) edges.push([x,   y+1, x,   y  ]);  // left   (reversed → CW)
+    }
+  }
+  if (!edges.length) return [];
+  const map = new Map();
+  edges.forEach(function(e, i) { map.set(e[0]+','+e[1], i); });
+  const used = new Uint8Array(edges.length);
+  let best = [], bestArea = -Infinity;
+  for (let s = 0; s < edges.length; s++) {
+    if (used[s]) continue;
+    const chain = []; let i = s, g = edges.length + 2;
+    while (!used[i] && g-- > 0) {
+      used[i] = 1;
+      chain.push([edges[i][0], edges[i][1]]);
+      i = map.get(edges[i][2]+','+edges[i][3]);
+      if (i === undefined) break;
+    }
+    if (chain.length < 3) continue;
+    // Shoelace signed area: positive = CW winding = outer boundary.
+    let area = 0;
+    for (let k = 0; k < chain.length; k++) {
+      const n = (k + 1) % chain.length;
+      area += (chain[k][0] * chain[n][1]) - (chain[n][0] * chain[k][1]);
+    }
+    area /= 2;
+    if (area > bestArea) { bestArea = area; best = chain; }
+  }
+  return best;
+}
+
+// Ramer–Douglas–Peucker simplification on a closed polygon (array of [x,y]).
+function wandSimplify(pts, eps) {
+  if (pts.length <= 3) return pts;
+  function ptSegDist(p, a, b) {
+    const dx = b[0]-a[0], dy = b[1]-a[1], l2 = dx*dx+dy*dy;
+    if (!l2) return Math.hypot(p[0]-a[0], p[1]-a[1]);
+    const t = Math.max(0, Math.min(1, ((p[0]-a[0])*dx+(p[1]-a[1])*dy)/l2));
+    return Math.hypot(p[0]-a[0]-t*dx, p[1]-a[1]-t*dy);
+  }
+  function rdp(arr, s, e, eps, out) {
+    let md = 0, mi = s;
+    for (let k = s+1; k < e; k++) { const d = ptSegDist(arr[k],arr[s],arr[e]); if (d>md){md=d;mi=k;} }
+    if (md > eps) { rdp(arr,s,mi,eps,out); rdp(arr,mi,e,eps,out); } else out.push(arr[e]);
+  }
+  const out = [pts[0]]; rdp(pts, 0, pts.length-1, eps, out); return out;
+}
+
+function doWand(opt) {
+  if (!wandImgData) return;
+  const { data, grad, w, h, sc } = wandImgData;
+
+  // Background image is rendered 1:1 in scene space, so scene coords = image coords.
+  const click = canvas.getPointer(opt.e);
+  const sx = Math.max(0, Math.min(w-1, Math.round(click.x * sc)));
+  const sy = Math.max(0, Math.min(h-1, Math.round(click.y * sc)));
+
+  const si = (sy * w + sx) * 4;
+  console.log('[wand] cache size:', w, 'x', h, 'sc:', sc.toFixed(4),
+              'seed px (wand-space):', sx, sy,
+              'seed RGB:', data[si], data[si+1], data[si+2],
+              'seed grad:', grad[sy*w+sx],
+              'tol:', wandTol, 'mask:', wandMaskData ? 'yes' : 'NO');
+  const mask = wandFloodFill(grad, w, h, sx, sy, wandTol, wandMaskData);
+  var filled = 0, sumX = 0, sumY = 0;
+  for (var mi = 0; mi < mask.length; mi++) {
+    if (mask[mi]) { filled++; sumX += mi % w; sumY += (mi / w) | 0; }
+  }
+  var cx = filled ? sumX/filled : sx, cy = filled ? sumY/filled : sy;
+  console.log('[wand] filled:', filled, '('+( 100*filled/(w*h)).toFixed(1)+'%)',
+              'center wand-space:', cx.toFixed(0), cy.toFixed(0),
+              '→ scene:', (cx/sc).toFixed(0), (cy/sc).toFixed(0),
+              '| seed scene:', (sx/sc).toFixed(0), (sy/sc).toFixed(0));
+  const raw  = wandContour(mask, w, h);
+  if (raw.length < 6) return;
+
+  const simp = wandSimplify(raw, 1.5);
+  if (simp.length < 3) return;
+
+  const pts = simp.map(function(p) { return { x: p[0]/sc, y: p[1]/sc }; });
+  const poly = createPolygon(pts, null, nextPolyId++);
+  canvas.add(poly);
+  poly.setCoords();
+  setWandMode(false);
+  canvas.setActiveObject(poly);
+  canvas.requestRenderAll();
+  updateStatus();
+  pushHistory();
+}
+
+// ---------------------------------------------------------------------------
 // Labelling
 // ---------------------------------------------------------------------------
 function assignLabel(label) {
@@ -773,8 +1067,21 @@ function deleteSelected() {
 // Status bar
 // ---------------------------------------------------------------------------
 function updateStatus() {
-  document.getElementById('status-mode').textContent =
-    'Mode: ' + (drawMode ? 'draw' : 'select');
+  let modeLabel;
+  if (drawMode) {
+    if (drawPoints.length === 0) {
+      modeLabel = 'draw — click to place vertices';
+    } else if (drawPoints.length < 3) {
+      modeLabel = 'draw — ' + drawPoints.length + ' pt(s) placed — keep clicking';
+    } else {
+      modeLabel = 'draw — ' + drawPoints.length + ' pts — click ● (first point) or double-click to finish · Esc to cancel';
+    }
+  } else if (wandMode) {
+    modeLabel = 'wand (edge ' + wandTol + ') — click inside an artifact; fill stops at image edges · Esc to exit';
+  } else {
+    modeLabel = 'select';
+  }
+  document.getElementById('status-mode').textContent = 'Mode: ' + modeLabel;
   document.getElementById('status-count').textContent =
     'Polygons: ' + allPolygons().length;
   document.getElementById('status-zoom').textContent =
@@ -842,6 +1149,65 @@ function loadImageBackground(stem) {
       return resp.blob();
     }).then(function (blob) {
       if (!blob) return;
+
+      // Build the wand pixel cache from the raw blob via createImageBitmap.
+      // This is always CORS-clean (no crossOrigin attribute involved), so
+      // getImageData never throws a SecurityError regardless of server headers.
+      createImageBitmap(blob).then(function(bmp) {
+        const WAND_MAX = 1600;
+        const sc = Math.min(1, WAND_MAX / Math.max(bmp.width, bmp.height));
+        const ww = Math.round(bmp.width * sc), wh = Math.round(bmp.height * sc);
+        const wc = document.createElement('canvas');
+        wc.width = ww; wc.height = wh;
+        const wct = wc.getContext('2d', { willReadFrequently: true });
+        wct.drawImage(bmp, 0, 0, ww, wh);
+        bmp.close();
+        try {
+          const raw = wct.getImageData(0, 0, ww, wh).data;
+          // Triple blur: smooths JPEG noise and individual cell structure so the
+          // gradient map captures artifact boundaries, not fine tissue texture.
+          const blur = blurRGB(blurRGB(blurRGB(raw, ww, wh), ww, wh), ww, wh);
+          const grad = new Uint8Array(ww * wh);
+          for (var gy = 0; gy < wh; gy++) {
+            for (var gx = 0; gx < ww; gx++) {
+              var gmax = 0;
+              const gi = (gy * ww + gx) * 4;
+              const ns4 = [];
+              if (gx > 0)    ns4.push((gy * ww + gx - 1) * 4);
+              if (gx < ww-1) ns4.push((gy * ww + gx + 1) * 4);
+              if (gy > 0)    ns4.push(((gy-1) * ww + gx) * 4);
+              if (gy < wh-1) ns4.push(((gy+1) * ww + gx) * 4);
+              for (var k = 0; k < ns4.length; k++) {
+                const ni = ns4[k];
+                for (var c = 0; c < 3; c++) {
+                  const d = Math.abs(blur[gi+c] - blur[ni+c]);
+                  if (d > gmax) gmax = d;
+                }
+              }
+              grad[gy * ww + gx] = gmax > 255 ? 255 : gmax;
+            }
+          }
+          wandImgData = { data: raw, grad, w: ww, h: wh, sc };
+        } catch(e) { wandImgData = null; }
+
+        // Load tissue mask in parallel — constrains flood fill to tissue only.
+        fetch('/api/mask/' + encodeURIComponent(stem)).then(function(r) {
+          return r.ok ? r.blob() : null;
+        }).then(function(maskBlob) {
+          if (!maskBlob) { wandMaskData = null; return; }
+          return createImageBitmap(maskBlob).then(function(mbmp) {
+            const mc = document.createElement('canvas');
+            mc.width = ww; mc.height = wh;
+            const mct = mc.getContext('2d', { willReadFrequently: true });
+            mct.drawImage(mbmp, 0, 0, ww, wh);
+            mbmp.close();
+            const px = mct.getImageData(0, 0, ww, wh).data;
+            wandMaskData = new Uint8Array(ww * wh);
+            for (var i = 0; i < ww * wh; i++) wandMaskData[i] = px[i * 4] > 127 ? 1 : 0;
+          });
+        }).catch(function() { wandMaskData = null; });
+      }).catch(function() { wandImgData = null; });
+
       const objURL = URL.createObjectURL(blob);
       fabric.Image.fromURL(objURL, function (img) {
         if (!img) { reject(new Error('Could not decode image for ' + stem)); return; }
@@ -888,6 +1254,8 @@ async function loadSlice(idx) {
   nextPolyId = 0;
   polyScale = 1;
   currentImgDims = { w: 0, h: 0 };
+  wandImgData  = null;
+  wandMaskData = null;
   renderSidebar();
   updateStatus();
 
@@ -1012,7 +1380,8 @@ function onKeyDown(e) {
     return;
   }
   if (e.key === 'Escape') {
-    if (drawMode) { cancelDrawing(); }
+    if (drawMode)      { cancelDrawing(); }
+    else if (wandMode) { setWandMode(false); }
     else { canvas.discardActiveObject(); canvas.requestRenderAll(); }
     return;
   }
@@ -1037,6 +1406,14 @@ function bindUI() {
   });
   document.getElementById('btn-draw').addEventListener('click', function () {
     setDrawMode(!drawMode);
+  });
+  document.getElementById('btn-wand').addEventListener('click', function () {
+    setWandMode(!wandMode);
+  });
+  document.getElementById('wand-tol').addEventListener('input', function () {
+    wandTol = parseInt(this.value, 10);
+    document.getElementById('wand-tol-val').textContent = wandTol;
+    updateStatus();
   });
   document.getElementById('btn-delete').addEventListener('click', deleteSelected);
   document.getElementById('btn-fold').addEventListener('click', function () { assignLabel('fold'); });
